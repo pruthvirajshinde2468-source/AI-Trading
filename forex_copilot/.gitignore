@@ -1,0 +1,28 @@
+# Ignore credential files containing API keys and login details
+credentials.py
+config/credentials.py
+
+# Ignore virtual environments
+venv/
+.venv/
+env/
+
+# Ignore Python runtime cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+
+# Ignore local databases and dynamic trade journals
+*.db
+data/*.db
+data/
+
+# Ignore logs
+logs/
+*.log
+
+# Ignore local environment variable files
+.env
+.env.local
