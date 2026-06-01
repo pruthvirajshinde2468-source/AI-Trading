@@ -6,19 +6,13 @@ By calculating position size dynamically based on the distance to our Stop Loss 
 we ensure we only risk exactly the specified percentage (e.g., 1.0%) of the account balance.
 
 Formula:
-  Position Size (Lots) = (Account Balance * Risk %) / (SL Distance in Pips * Pip Value per Lot)
-
-Contract Sizes (Standard Lots):
-- Standard Forex Pair (e.g., EURUSD): 1 Lot = 100,000 base currency units.
-  - 1 Pip = 0.0001 (for most pairs).
-  - Pip Value = $10.00 per Standard Lot when USD is the quote currency.
-- Gold (XAUUSD): 1 Lot = 100 ounces.
-  - 1 Pip/Tick (0.10 price change) = $10.00 per Standard Lot.
-  - A 1.00 dollar move in Gold price = $100.00 per Standard Lot.
+  lots = (account_balance * risk_per_trade) / (pip_distance * pip_value_per_pip_per_lot)
 """
 
+import math
 from loguru import logger
 from forex_copilot.config import settings
+
 
 class PositionSizer:
     """
@@ -27,83 +21,94 @@ class PositionSizer:
 
     @staticmethod
     def calculate_lot_size(
-        balance: float,
+        symbol: str,
         entry: float,
         sl: float,
-        symbol: str
-    ) -> dict:
+        account_balance: float,
+        mt5_data
+    ) -> tuple[float, float]:
         """
-        Calculates position size and risk metrics.
-        
+        Calculates position size and re-calculates exact dollar risk.
+
         Args:
-            balance: Current account balance (e.g., 1000.0)
+            symbol: Trading symbol (e.g., "EURUSD", "XAUUSD")
             entry: Entry price (e.g., 1.0850)
             sl: Stop Loss price (e.g., 1.0830)
-            symbol: Trading symbol (e.g., "EURUSD", "XAUUSD")
+            account_balance: Account balance in base currency
+            mt5_data: MT5 data reader client (MT5Data instance)
 
         Returns:
-            dict containing:
-                - lot_size: Sized volume in lots (e.g., 0.05)
-                - risk_amount: Risked capital in dollars (e.g., 10.0)
-                - pip_distance: Distance from entry to SL in pips (e.g., 20.0)
+            (lot_size, actual_risk_usd): Sized lots (float) and exact dollar risk (float)
         """
-        risk_pct = settings.RISK_PER_TRADE
-        risk_amount = balance * risk_pct
         price_distance = abs(entry - sl)
-
         if price_distance <= 0:
             logger.warning("Stop loss distance is zero. Cannot calculate position size.")
-            return {"lot_size": 0.0, "risk_amount": 0.0, "pip_distance": 0.0}
+            return 0.0, 0.0
 
         symbol_upper = symbol.upper()
 
-        if symbol_upper == "XAUUSD":
-            # For gold, a price change of 1.00 unit = 100 ounces.
-            # So standard contract size is 100. 1.00 USD price move = $100.00 risk per standard lot.
-            # The distance in points/dollars is direct entry - sl.
-            contract_size = 100
-            # Pip distance for gold is often described in cents/ticks, but let's count $1.00 moves.
-            # Let's define pips as $0.10 price points for gold standard.
-            pip_distance = price_distance * 10
-            lot_size = risk_amount / (price_distance * contract_size)
-            
-        elif "JPY" in symbol_upper:
-            # JPY pairs use 2 decimal places. 1 pip = 0.01
+        # 1. Determine pip size
+        if "JPY" in symbol_upper:
             pip_size = 0.01
-            pip_distance = price_distance / pip_size
-            # Standard contract size is 100,000. 
-            # If account is USD, we assume pip value is approx $9.00 per lot (or standard $10 for ease/approximation).
-            # To be simple and robust:
-            pip_value_usd = 9.0  # Safe approximation for JPY crosses
-            lot_size = risk_amount / (pip_distance * pip_value_usd)
-
+        elif "XAU" in symbol_upper:
+            pip_size = 0.1
         else:
-            # Standard EURUSD/GBPUSD style pairs. 1 pip = 0.0001
             pip_size = 0.0001
-            pip_distance = price_distance / pip_size
-            pip_value_usd = 10.0  # 1 standard lot = $10/pip when USD is the counter currency
-            lot_size = risk_amount / (pip_distance * pip_value_usd)
 
-        # MT5 limits minimum lot size to 0.01, and volume step is 0.01.
-        # We round down to nearest 0.01 lot to ensure we don't accidentally exceed our risk ceiling.
-        rounded_lot_size = max(0.01, round(lot_size - 0.005, 2))
-
-        # Re-calculate exact risk using rounded lots
-        if symbol_upper == "XAUUSD":
-            exact_risk = rounded_lot_size * price_distance * 100
-        elif "JPY" in symbol_upper:
-            exact_risk = rounded_lot_size * pip_distance * 9.0
+        # 2. Get structural details from MT5 symbol info
+        symbol_info = mt5_data.get_symbol_info(symbol_upper)
+        if symbol_info:
+            contract_size = symbol_info["contract_size"]
+            pip_value = symbol_info["pip_value"]
+            min_lot = symbol_info["min_lot"]
+            lot_step = symbol_info["lot_step"]
         else:
-            exact_risk = rounded_lot_size * pip_distance * 10.0
+            # Safe fallbacks if MT5 is offline/mocked
+            logger.warning(f"Could not retrieve symbol info for {symbol_upper} from MT5. Using default fallbacks.")
+            min_lot = 0.01
+            lot_step = 0.01
+            if "XAU" in symbol_upper:
+                contract_size = 100.0
+                pip_value = 10.0  # $10.00 per standard lot per $0.10 price move
+            elif "JPY" in symbol_upper:
+                contract_size = 100000.0
+                pip_value = 9.0  # Approx pip value USD for JPY crosses
+            else:
+                contract_size = 100000.0
+                pip_value = 10.0  # $10.00 per standard lot per 0.0001 move
+
+        # 3. Calculate raw lot sizing
+        risk_amount = account_balance * settings.RISK_PER_TRADE
+        pip_distance = price_distance / pip_size
+        
+        # Avoid division by zero
+        if pip_distance <= 0 or pip_value <= 0:
+            return 0.0, 0.0
+
+        raw_lots = risk_amount / (pip_distance * pip_value)
+
+        # 4. Round DOWN to broker lot step to avoid exceeding risk limits
+        # E.g. if raw_lots = 0.057 and step = 0.01, rounded_lots = 0.05
+        precision = int(abs(math.log10(lot_step))) if lot_step > 0 else 2
+        factor = 1.0 / lot_step
+        rounded_lots = math.floor(raw_lots * factor) / factor
+        rounded_lots = round(rounded_lots, precision)
+
+        # 5. Check if under minimum lot threshold
+        if rounded_lots < min_lot:
+            logger.warning(
+                f"Position size calculation: lots ({raw_lots:.4f}) is below broker min_lot ({min_lot}). "
+                "stop too wide, trade should be skipped."
+            )
+            return 0.0, 0.0
+
+        # 6. Calculate actual dollar risk representing this exact rounded lot size
+        actual_risk = rounded_lots * pip_distance * pip_value
 
         logger.info(
-            f"Sizing for {symbol_upper} (Balance: ${balance:.2f}): "
-            f"Risking ${risk_amount:.2f} ({risk_pct*100:.1f}%), "
-            f"SL Distance: {pip_distance:.1f} pips. Sized: {rounded_lot_size:.2f} Lots."
+            f"Position Sizer: Sized {symbol_upper} Setup. "
+            f"Raw: {raw_lots:.3f} lots | Rounded: {rounded_lots:.2f} lots | "
+            f"Target Risk: ${risk_amount:.2f} | Actual Risk: ${actual_risk:.2f}"
         )
 
-        return {
-            "lot_size": rounded_lot_size,
-            "risk_amount": exact_risk,
-            "pip_distance": pip_distance
-        }
+        return rounded_lots, actual_risk

@@ -10,6 +10,7 @@ import os
 import sys
 import time
 import argparse
+import threading
 import pandas as pd
 from loguru import logger
 
@@ -116,6 +117,11 @@ def run_scanner(min_touches: int = 3):
     from forex_copilot.core.mt5_data import MT5Data
     from forex_copilot.detectors.support_resistance import SupportResistanceBounceDetector
     from forex_copilot.detectors.base import SetupValidator
+    from forex_copilot.core.position_sizer import PositionSizer
+    from forex_copilot.core.risk_rules import RiskRules
+    from forex_copilot.ai.claude_client import ClaudeReviewer
+    from forex_copilot.journal.trade_journal import TradeJournal
+    from forex_copilot.delivery.telegram_bot import TelegramNotifier
 
     logger.info(f"Starting support/resistance scanner loop (min_touches={min_touches})...")
     
@@ -130,12 +136,34 @@ def run_scanner(min_touches: int = 3):
         logger.error("Could not establish initial connection to MT5 terminal. Stopping scanner.")
         return
 
+    # Initialize supporting components
+    journal = TradeJournal()
+    risk_rules = RiskRules(mt5_client, journal)
+    claude = ClaudeReviewer(api_key=credentials.ANTHROPIC_API_KEY)
+    telegram = TelegramNotifier(
+        bot_token=credentials.TELEGRAM_BOT_TOKEN,
+        chat_id=credentials.TELEGRAM_CHAT_ID
+    )
+
     # Instantiate detector strategy
     detector = SupportResistanceBounceDetector(min_touches=min_touches)
     
     # Dictionary to track last setup candle time per pair to prevent duplicates
     # Key: symbol (str) -> Value: timestamp of the M15 trigger candle (pd.Timestamp)
     last_setup_time = {}
+
+    # Start background thread for Telegram polling & MT5 position reconciliation.
+    # This daemon thread runs every 60 seconds so we catch user replies and
+    # auto-link trades without blocking the main scan loop.
+    stop_event = threading.Event()
+    bg_thread = threading.Thread(
+        target=_background_poller,
+        args=(mt5_client, journal, telegram, stop_event),
+        daemon=True,
+        name="background-poller"
+    )
+    bg_thread.start()
+    logger.info("Background poller thread started (Telegram replies + MT5 reconciliation, every 60s).")
 
     try:
         while True:
@@ -186,23 +214,110 @@ def run_scanner(min_touches: int = 3):
                     # Run sanity checks
                     is_valid, reason = SetupValidator(setup, spread_pips)
                     if is_valid:
+                        # 1. Fetch live account balance
+                        acc_info = mt5_client.get_account_info()
+                        if not acc_info:
+                            logger.warning("Could not retrieve account info from MT5. Skipping setup evaluation.")
+                            continue
+                        
+                        balance = acc_info["balance"]
+
+                        # 2. Position Sizing
+                        lot_size, actual_risk = PositionSizer.calculate_lot_size(
+                            symbol=symbol_upper,
+                            entry=setup.entry,
+                            sl=setup.stop_loss,
+                            account_balance=balance,
+                            mt5_data=mt5_client
+                        )
+
+                        if lot_size == 0.0:
+                            logger.info(f"Skipping setup for {symbol_upper}. Sizer returned 0.0 lots (stop too wide).")
+                            continue
+
+                        # 3. Check Risk Rules
+                        allowed, risk_reason = risk_rules.can_suggest_trade(symbol_upper, actual_risk)
+                        if not allowed:
+                            logger.warning(f"Trade suggestion rejected by RiskRules: {risk_reason}")
+                            # Send WARNING directly to Telegram and skip
+                            telegram.send_message(
+                                f"⚠️ <b>RISK RULE VIOLATION BLOCKED</b>\n"
+                                f"Pair: <b>{symbol_upper}</b>\n"
+                                f"Reason: <i>{risk_reason}</i>",
+                                level="WARNING"
+                            )
+                            continue
+
                         # Update tracker and lock out future triggers for 4 candles
                         last_setup_time[symbol_upper] = current_ts
+
+                        # 4. Fetch daily start equity and suggestions count for Claude context
+                        broker_date = risk_rules.get_broker_date_str()
+                        suggestions_today = journal.get_suggestions_count_for_date(broker_date)
+                        daily_pnl_pct = risk_rules.get_daily_pnl_pct()
+                        remaining_budget = risk_rules.get_remaining_daily_budget()
+
+                        account_context = {
+                            "balance": balance,
+                            "daily_pnl_pct": daily_pnl_pct,
+                            "remaining_budget": remaining_budget,
+                            "suggestions_today": suggestions_today
+                        }
+
+                        # 5. AI Reviewer
+                        ai_review = claude.review_setup(setup, account_context)
+
+                        # 6. Database Log
+                        suggestion_id = journal.log_suggestion(setup, lot_size, actual_risk, ai_review)
+
+                        # 7. Telegram Delivery
+                        daily_start = journal.get_daily_start_equity(broker_date)
+                        current_equity = acc_info["equity"]
+                        if daily_start:
+                            actual_daily_pnl = current_equity - daily_start
+                            actual_daily_pnl_pct = actual_daily_pnl / daily_start
+                        else:
+                            actual_daily_pnl = 0.0
+                            actual_daily_pnl_pct = 0.0
+
+                        combined_dict = {
+                            "symbol": symbol_upper,
+                            "direction": setup.side.upper(),
+                            "entry": setup.entry,
+                            "sl": setup.stop_loss,
+                            "tp": setup.take_profit,
+                            "lot_size": lot_size,
+                            "risk_amount": actual_risk,
+                            "risk_pct": (actual_risk / balance) * 100.0 if balance > 0 else 1.0,
+                            "raw_score": setup.raw_score,
+                            "ai_confidence": ai_review.get("confidence", setup.raw_score),
+                            "reason": ai_review.get("reasoning", setup.reasoning),
+                            "daily_pnl": actual_daily_pnl,
+                            "daily_pnl_pct": actual_daily_pnl_pct,
+                            "risk_budget_left": remaining_budget
+                        }
+
+                        telegram_msg_id = telegram.send_setup(combined_dict)
+
+                        # Link the Telegram message_id to the suggestion so the user
+                        # can reply "taken" or "skipped" directly to this message.
+                        if telegram_msg_id and suggestion_id:
+                            journal.update_telegram_message_id(suggestion_id, telegram_msg_id)
 
                         decimals = 2 if ("XAU" in symbol_upper or "JPY" in symbol_upper) else 4
 
                         # Log setup nicely to terminal console
                         print("\n" + "🔥" * 20)
-                        print(f"VALID TRADE SETUP: {symbol_upper} {setup.side.upper()}")
+                        print(f"VALID TRADE SUGGESTION SENT: {symbol_upper} {setup.side.upper()}")
                         print("-" * 40)
-                        print(f"Timeframe:   {setup.timeframe}")
-                        print(f"Detector:    {setup.detector_name}")
-                        print(f"Entry Price: {setup.entry:.{decimals}f}")
-                        print(f"Stop Loss:   {setup.stop_loss:.{decimals}f}")
-                        print(f"Take Profit: {setup.take_profit:.{decimals}f}")
-                        print(f"Raw Score:   {setup.raw_score:.1f}/100")
-                        print(f"Reasoning:   {setup.reasoning}")
-                        print(f"Features:    {setup.features}")
+                        print(f"Suggestion ID: {suggestion_id}")
+                        print(f"Entry Price:   {setup.entry:.{decimals}f}")
+                        print(f"Stop Loss:     {setup.stop_loss:.{decimals}f}")
+                        print(f"Take Profit:   {setup.take_profit:.{decimals}f}")
+                        print(f"Lots Sized:    {lot_size:.2f} lots | Risk: ${actual_risk:.2f}")
+                        print(f"Detector Raw:  {setup.raw_score:.1f}/100")
+                        print(f"AI Confidence: {combined_dict['ai_confidence']:.0f}/100")
+                        print(f"AI Reasoning:  {combined_dict['reason']}")
                         print("🔥" * 20 + "\n")
                     else:
                         logger.debug(f"Rejected raw setup for {symbol_upper}: {reason}")
@@ -215,8 +330,52 @@ def run_scanner(min_touches: int = 3):
     except Exception as e:
         logger.critical(f"Scanner crash encountered: {e}")
     finally:
+        # Signal the background poller to stop gracefully
+        stop_event.set()
+        bg_thread.join(timeout=5)
         mt5_client.disconnect()
         logger.info("MT5 link shut down.")
+
+
+def _background_poller(mt5_client, journal, telegram, stop_event: threading.Event):
+    """
+    Background daemon thread that runs every 60 seconds to:
+      1. Poll Telegram for user replies ("taken", "skipped") and commands (/summary).
+      2. Reconcile open MT5 positions against recent suggestions (auto-linking).
+      3. Detect closed trades and sync P&L from MT5 deal history.
+
+    This thread is intentionally defensive — any exception is caught and logged
+    so it never crashes the main scanner loop.
+    """
+    logger.info("Background poller initialized. First poll in 60 seconds.")
+
+    while not stop_event.is_set():
+        # Wait 60 seconds between each poll cycle, but check stop_event every second
+        # so we shut down promptly on KeyboardInterrupt.
+        if stop_event.wait(timeout=60):
+            break
+
+        try:
+            # --- 1. Poll Telegram for user replies and commands ---
+            updates_processed = telegram.poll_updates(journal)
+            if updates_processed > 0:
+                logger.info(f"Telegram poller processed {updates_processed} update(s).")
+
+            # --- 2. Reconcile MT5 positions ---
+            if mt5_client.is_connected():
+                open_positions = mt5_client.get_open_positions()
+                if open_positions is not None:
+                    journal.reconcile_positions(
+                        open_positions,
+                        fetch_history_deal_func=mt5_client.fetch_history_deal_close
+                    )
+            else:
+                logger.debug("Background poller: MT5 not connected, skipping reconciliation.")
+
+        except Exception as e:
+            logger.error(f"Background poller error (non-fatal): {e}")
+
+    logger.info("Background poller thread stopped.")
 
 
 if __name__ == "__main__":

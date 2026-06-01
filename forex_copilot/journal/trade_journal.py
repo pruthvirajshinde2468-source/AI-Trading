@@ -38,7 +38,9 @@ class Suggestion(Base):
     risk_amount = Column(Float, nullable=False)
     confidence = Column(Float, nullable=False)
     reasoning_text = Column(String(1000), nullable=True)
-    was_taken = Column(Boolean, nullable=True, default=None)
+    was_taken = Column(Boolean, nullable=True, default=None)  # True = taken, False = skipped, None = suggested
+    telegram_message_id = Column(Integer, nullable=True, index=True)
+    skipped_reason = Column(String(200), nullable=True)
 
 
 class TradeTaken(Base):
@@ -176,31 +178,54 @@ class TradeJournal:
     # Suggestion Helpers
     # =====================================================================
 
-    def log_suggestion(self, setup: dict, lot_size: float, risk_usd: float) -> int | None:
+    def log_suggestion(self, setup: any, lot_size: float, risk_usd: float, ai_review: dict = None, telegram_message_id: int = None) -> int | None:
         """
         Saves a trade suggestion and returns its unique ID.
         """
         session = self.Session()
         try:
+            # Handle Setup dataclass object or dictionary
+            is_dataclass = not isinstance(setup, dict)
+            symbol = setup.symbol.upper() if is_dataclass else setup['symbol'].upper()
+            side = setup.side.upper() if is_dataclass else setup.get('direction', setup.get('side', 'BUY')).upper()
+            entry = float(setup.entry if is_dataclass else setup['entry'])
+            sl = float(setup.stop_loss if is_dataclass else setup['sl'])
+            tp = float(setup.take_profit if is_dataclass else setup['tp'])
+            
+            # Determine confidence and reasoning (with AI review integration)
+            raw_score = float(setup.raw_score if is_dataclass else setup.get('raw_score', setup.get('confidence', 50.0)))
+            confidence = raw_score
+            reasoning_text = setup.reasoning if is_dataclass else setup.get('reason', '')
+
+            if ai_review:
+                confidence = float(ai_review.get("confidence", confidence))
+                reasoning = ai_review.get("reasoning", "")
+                red_flags = ai_review.get("red_flags", [])
+                
+                reasoning_text = reasoning
+                if red_flags:
+                    reasoning_text += "\nRed Flags: " + ", ".join(red_flags)
+
             suggestion = Suggestion(
-                symbol=setup['symbol'].upper(),
-                side=setup['direction'].upper(),
-                entry=float(setup['entry']),
-                sl=float(setup['sl']),
-                tp=float(setup['tp']),
+                symbol=symbol,
+                side=side,
+                entry=entry,
+                sl=sl,
+                tp=tp,
                 lot_size=float(lot_size),
                 risk_amount=float(risk_usd),
-                confidence=float(setup.get('confidence', 50.0)),
-                reasoning_text=setup.get('reason', '')
+                confidence=confidence,
+                reasoning_text=reasoning_text,
+                telegram_message_id=telegram_message_id
             )
             session.add(suggestion)
             session.commit()
             
             # Increment suggestion count for current date
-            broker_date_str = setup.get("broker_date", date.today().strftime("%Y-%m-%d"))
+            broker_date_str = setup.get("broker_date", date.today().strftime("%Y-%m-%d")) if isinstance(setup, dict) else date.today().strftime("%Y-%m-%d")
             self.increment_suggestions_count_for_date(broker_date_str)
 
-            logger.info(f"Logged co-pilot suggestion #{suggestion.id} for {setup['symbol']}")
+            logger.info(f"Logged co-pilot suggestion #{suggestion.id} for {symbol}")
             return suggestion.id
         except Exception as e:
             session.rollback()
@@ -209,22 +234,111 @@ class TradeJournal:
         finally:
             session.close()
 
-    def mark_suggestion_taken(self, suggestion_id: int, ticket: int, open_time: datetime = None) -> bool:
+    def update_telegram_message_id(self, suggestion_id: int, telegram_message_id: int) -> bool:
+        """Associates the sent Telegram message_id with the suggestion record."""
+        session = self.Session()
+        try:
+            sugg = session.query(Suggestion).filter(Suggestion.id == suggestion_id).first()
+            if sugg:
+                sugg.telegram_message_id = telegram_message_id
+                session.commit()
+                return True
+            return False
+        except Exception as e:
+            session.rollback()
+            logger.error(f"Failed to update Telegram message ID: {e}")
+            return False
+        finally:
+            session.close()
+
+    def get_suggestion_by_telegram_msg_id(self, telegram_message_id: int) -> dict | None:
         """
-        Updates a suggestion status to was_taken = True.
+        Finds a suggestion by its Telegram message_id (used when the user replies
+        to a setup card message to mark it as taken or skipped).
+
+        Returns:
+            dict with id, symbol, side, entry, sl, tp, lot_size, was_taken — or None.
+        """
+        session = self.Session()
+        try:
+            sugg = session.query(Suggestion).filter(
+                Suggestion.telegram_message_id == telegram_message_id
+            ).first()
+            if sugg:
+                return {
+                    "id": sugg.id,
+                    "symbol": sugg.symbol,
+                    "side": sugg.side,
+                    "entry": sugg.entry,
+                    "sl": sugg.sl,
+                    "tp": sugg.tp,
+                    "lot_size": sugg.lot_size,
+                    "was_taken": sugg.was_taken
+                }
+            return None
+        except Exception as e:
+            logger.error(f"Failed to look up suggestion by Telegram message_id: {e}")
+            return None
+        finally:
+            session.close()
+
+    def mark_suggestion_taken(self, suggestion_id: int, actual_entry: float, ticket: int, notes: str = None) -> bool:
+        """
+        Updates a suggestion status to was_taken = True and creates a TradeTaken record.
         """
         session = self.Session()
         try:
             sugg = session.query(Suggestion).filter(Suggestion.id == suggestion_id).first()
             if sugg:
                 sugg.was_taken = True
+                
+                # Check if TradeTaken already exists for this ticket
+                trade = session.query(TradeTaken).filter(TradeTaken.ticket == ticket).first()
+                if not trade:
+                    trade = TradeTaken(
+                        suggestion_id=suggestion_id,
+                        ticket=ticket,
+                        symbol=sugg.symbol,
+                        side=sugg.side,
+                        entry=float(actual_entry),
+                        sl=sugg.sl,
+                        tp=sugg.tp,
+                        lot_size=sugg.lot_size,
+                        open_time=datetime.utcnow(),
+                        notes=notes
+                    )
+                    session.add(trade)
+                    logger.info(f"Logged new TradeTaken linked to Suggestion #{suggestion_id} (Ticket: {ticket})")
+                else:
+                    trade.suggestion_id = suggestion_id
+                    trade.entry = float(actual_entry)
+                    logger.info(f"Linked existing TradeTaken (Ticket: {ticket}) to Suggestion #{suggestion_id}")
+                
                 session.commit()
-                logger.info(f"Suggestion #{suggestion_id} marked as TAKEN by user (Ticket: {ticket}).")
                 return True
             return False
         except Exception as e:
             session.rollback()
             logger.error(f"Error marking suggestion as taken: {e}")
+            return False
+        finally:
+            session.close()
+
+    def mark_suggestion_skipped(self, suggestion_id: int, reason: str = None) -> bool:
+        """Marks a suggestion status as was_taken = False (skipped) with optional reason."""
+        session = self.Session()
+        try:
+            sugg = session.query(Suggestion).filter(Suggestion.id == suggestion_id).first()
+            if sugg:
+                sugg.was_taken = False
+                sugg.skipped_reason = reason
+                session.commit()
+                logger.info(f"Suggestion #{suggestion_id} marked as SKIPPED. Reason: {reason}")
+                return True
+            return False
+        except Exception as e:
+            session.rollback()
+            logger.error(f"Error marking suggestion as skipped: {e}")
             return False
         finally:
             session.close()
@@ -242,108 +356,257 @@ class TradeJournal:
         return new_count
 
     # =====================================================================
-    # MT5 Position Reconciler
+    # MT5 Position Reconciler & Historical Closed Deals Updates
     # =====================================================================
 
-    def reconcile_positions_and_history(self, open_positions: list[dict], fetch_history_deal_func) -> None:
+    def reconcile_positions(self, open_positions: list[dict], fetch_history_deal_func=None) -> list:
         """
-        Reconciles locally logged trades with active MT5 positions and deal histories.
+        Reconciles currently active MT5 positions against recent suggestions.
+        Auto-links trades matching symbols, directions, entry ranges (+/-5 pips), and timestamps (within 30 mins).
+        Otherwise logs them as manual trades.
 
         Args:
             open_positions: List of dictionaries matching active MT5 positions.
                             Format: [{"ticket": int, "symbol": str, "type": "BUY"/"SELL",
                                      "volume": float, "price_open": float, "sl": float,
                                      "tp": float, "time": datetime}]
-            fetch_history_deal_func: Callback taking ticket (int) and returning:
-                                     {"close_time": datetime, "close_price": float, "pnl": float, "close_reason": str}
-                                     or None if lookup fails or is incomplete.
+            fetch_history_deal_func: Callback taking ticket (int) and returning closure details.
         """
         session = self.Session()
+        reconciled_trades = []
         try:
             active_tickets = {pos["ticket"] for pos in open_positions}
 
-            # 1. Reconcile/insert open positions
             for pos in open_positions:
                 ticket = pos["ticket"]
+                symbol = pos["symbol"].upper()
+                side = pos["type"].upper()
+                entry = float(pos["price_open"])
+                open_time = pos["time"]
+
+                # Determine pip size for 5 pip threshold range check
+                pip_size = 0.01 if "JPY" in symbol else (0.1 if "XAU" in symbol else 0.0001)
+
                 trade = session.query(TradeTaken).filter(TradeTaken.ticket == ticket).first()
-                
                 if not trade:
-                    # Look back up to 2 hours for a matching co-pilot suggestion
-                    time_limit = pos["time"] - timedelta(hours=2)
+                    # Check if there is an active matching suggestion, including those marked taken but not yet reconciled (negative dummy tickets)
+                    time_limit_start = open_time - timedelta(minutes=30)
+                    time_limit_end = open_time + timedelta(minutes=30)
                     sugg = session.query(Suggestion).filter(
-                        Suggestion.symbol == pos["symbol"].upper(),
-                        Suggestion.side == pos["type"].upper(),
-                        Suggestion.was_taken == None,
-                        Suggestion.ts >= time_limit
-                    ).order_by(Suggestion.ts.desc()).first()
+                        Suggestion.symbol == symbol,
+                        Suggestion.side == side,
+                        Suggestion.ts >= time_limit_start,
+                        Suggestion.ts <= time_limit_end
+                    ).order_by(Suggestion.ts.desc()).all()
 
                     suggestion_id = None
-                    if sugg:
-                        sugg.was_taken = True
-                        suggestion_id = sugg.id
-                        logger.info(f"Auto-linked ticket {ticket} to Suggestion #{suggestion_id}")
+                    dummy_trade_updated = False
+                    for s in sugg:
+                        if s.was_taken == True:
+                            # Check for a matching dummy ticket trade
+                            dummy_trade = session.query(TradeTaken).filter(TradeTaken.ticket == -s.id).first()
+                            if dummy_trade:
+                                # Update dummy trade to real ticket
+                                dummy_trade.ticket = ticket
+                                dummy_trade.open_time = open_time
+                                dummy_trade.sl = float(pos["sl"])
+                                dummy_trade.tp = float(pos["tp"])
+                                dummy_trade.lot_size = float(pos["volume"])
+                                dummy_trade.entry = entry
+                                dummy_trade.notes = (dummy_trade.notes or "") + " | Synced with MT5 ticket"
+                                suggestion_id = s.id
+                                trade = dummy_trade
+                                dummy_trade_updated = True
+                                logger.info(f"Reconciled dummy TradeTaken for Suggestion #{s.id} with real MT5 Ticket {ticket}.")
+                                break
+                        elif s.was_taken is None:
+                            if abs(entry - s.entry) <= 5.0 * pip_size:
+                                s.was_taken = True
+                                suggestion_id = s.id
+                                logger.info(f"Auto-linked MT5 Ticket {ticket} to Suggestion #{suggestion_id} (+/- 5 pips match).")
+                                break
 
-                    # Insert new active trade row
-                    trade = TradeTaken(
-                        suggestion_id=suggestion_id,
-                        ticket=ticket,
-                        symbol=pos["symbol"].upper(),
-                        side=pos["type"].upper(),
-                        entry=float(pos["price_open"]),
-                        sl=float(pos["sl"]),
-                        tp=float(pos["tp"]),
-                        lot_size=float(pos["volume"]),
-                        open_time=pos["time"],
-                        close_time=None
-                    )
-                    session.add(trade)
-                    logger.info(f"Logged new open trade from MT5. Ticket: {ticket}")
+                    if not dummy_trade_updated:
+                        trade = TradeTaken(
+                            suggestion_id=suggestion_id,
+                            ticket=ticket,
+                            symbol=symbol,
+                            side=side,
+                            entry=entry,
+                            sl=float(pos["sl"]),
+                            tp=float(pos["tp"]),
+                            lot_size=float(pos["volume"]),
+                            open_time=open_time,
+                            close_time=None,
+                            notes="Auto-linked trade" if suggestion_id else "Auto-detected manual trade"
+                        )
+                        session.add(trade)
+                        logger.info(f"Logged new MT5 open trade (Ticket: {ticket}) | Linked Suggestion: {suggestion_id}")
                 else:
-                    # Update parameters in case the user adjusted SL/TP manually
+                    # Update dynamic parameters
                     trade.sl = float(pos["sl"])
                     trade.tp = float(pos["tp"])
                     trade.lot_size = float(pos["volume"])
 
+                reconciled_trades.append(trade)
+
             session.commit()
 
-            # 2. Reconcile closed positions
-            # Any trade in trade_journal with close_time IS NULL that is no longer active in MT5
-            open_db_trades = session.query(TradeTaken).filter(TradeTaken.close_time == None).all()
-            for trade in open_db_trades:
-                if trade.ticket not in active_tickets:
-                    # Query closing deal metrics from the broker terminal history
-                    logger.info(f"Trade ticket {trade.ticket} no longer active. Querying closing details...")
-                    close_info = fetch_history_deal_func(trade.ticket)
-                    if close_info:
-                        trade.close_time = close_info["close_time"]
-                        trade.close_price = close_info["close_price"]
-                        trade.pnl = close_info["pnl"]
-                        
-                        # Determine close reason if not provided by broker
-                        close_reason = close_info.get("close_reason")
-                        if not close_reason:
-                            # Estimate based on price closeness
-                            close_price = close_info["close_price"]
-                            sl_dist = abs(close_price - trade.sl) if trade.sl else 999.0
-                            tp_dist = abs(close_price - trade.tp) if trade.tp else 999.0
+            # Process closed trades
+            if fetch_history_deal_func:
+                open_db_trades = session.query(TradeTaken).filter(TradeTaken.close_time == None).all()
+                for t in open_db_trades:
+                    if t.ticket not in active_tickets:
+                        logger.info(f"Trade ticket {t.ticket} closed. Querying MT5 deal history...")
+                        close_info = fetch_history_deal_func(t.ticket)
+                        if close_info:
+                            t.close_time = close_info["close_time"]
+                            t.close_price = close_info["close_price"]
+                            t.pnl = close_info["pnl"]
+                            t.close_reason = close_info.get("close_reason", "Manual")
+                            logger.info(f"Reconciled closed ticket {t.ticket} PnL: ${t.pnl:+.2f} Reason: {t.close_reason}")
                             
-                            # Tolerance depends on symbol decimals
-                            decimals = 2 if ("XAU" in trade.symbol or "JPY" in trade.symbol) else 4
-                            tol = 0.05 if decimals == 2 else 0.0005
-                            
-                            if sl_dist <= tol:
-                                close_reason = "SL"
-                            elif tp_dist <= tol:
-                                close_reason = "TP"
-                            else:
-                                close_reason = "Manual"
-                                
-                        trade.close_reason = close_reason
-                        logger.info(f"Reconciled closed ticket {trade.ticket} PnL: ${trade.pnl:+.2f} Reason: {close_reason}")
-            
+                            # Trigger update of daily performance metrics summary
+                            close_date = t.close_time.date()
+                            self._update_daily_summary(close_date, session)
+
             session.commit()
+            return reconciled_trades
         except Exception as e:
             session.rollback()
-            logger.error(f"Error during reconciliation: {e}")
+            logger.error(f"Error during reconciliation process: {e}")
+            return []
+        finally:
+            session.close()
+
+    def _update_daily_summary(self, summary_date: date, session) -> None:
+        """
+        Aggregates daily performance statistics and saves to daily_summary table.
+        """
+        try:
+            # Query all trades closed on this date
+            start_dt = datetime.combine(summary_date, time.min)
+            end_dt = datetime.combine(summary_date, time.max)
+            
+            closed_trades = session.query(TradeTaken).filter(
+                TradeTaken.close_time >= start_dt,
+                TradeTaken.close_time <= end_dt
+            ).all()
+
+            trades_count = len(closed_trades)
+            win_count = sum(1 for t in closed_trades if t.pnl and t.pnl > 0)
+            loss_count = sum(1 for t in closed_trades if t.pnl and t.pnl < 0)
+            total_pnl = sum(t.pnl for t in closed_trades if t.pnl is not None)
+
+            # Get daily start equity from database state
+            date_str = summary_date.strftime("%Y-%m-%d")
+            daily_start = self.get_daily_start_equity(date_str)
+            if not daily_start:
+                # Fallback to sum of balances or standard base equity
+                daily_start = 1000.0
+
+            ending_equity = daily_start + total_pnl
+            pnl_pct = total_pnl / daily_start if daily_start > 0 else 0.0
+
+            summary = session.query(DailySummary).filter(DailySummary.date == summary_date).first()
+            if not summary:
+                summary = DailySummary(
+                    date=summary_date,
+                    starting_equity=daily_start,
+                    ending_equity=ending_equity,
+                    pnl=total_pnl,
+                    pnl_pct=pnl_pct,
+                    trades_count=trades_count,
+                    win_count=win_count,
+                    loss_count=loss_count
+                )
+                session.add(summary)
+            else:
+                summary.ending_equity = ending_equity
+                summary.pnl = total_pnl
+                summary.pnl_pct = pnl_pct
+                summary.trades_count = trades_count
+                summary.win_count = win_count
+                summary.loss_count = loss_count
+
+            logger.info(f"Updated Daily Summary for {date_str} | Closed Trades: {trades_count} | Net PnL: ${total_pnl:+.2f}")
+        except Exception as e:
+            logger.error(f"Failed to update daily summary: {e}")
+
+    # =====================================================================
+    # Summary Queries
+    # =====================================================================
+
+    def get_summary_metrics(self, query_date: date = None) -> dict:
+        """
+        Queries database logs to return performance statistics for a specific date (defaults to today).
+        """
+        if query_date is None:
+            query_date = date.today()
+
+        session = self.Session()
+        try:
+            start_dt = datetime.combine(query_date, time.min)
+            end_dt = datetime.combine(query_date, time.max)
+            date_str = query_date.strftime("%Y-%m-%d")
+
+            # 1. Total suggestions count
+            suggestions_count = session.query(Suggestion).filter(
+                Suggestion.ts >= start_dt,
+                Suggestion.ts <= end_dt
+            ).count()
+
+            # 2. Taken vs Skipped ratios
+            taken_count = session.query(Suggestion).filter(
+                Suggestion.ts >= start_dt,
+                Suggestion.ts <= end_dt,
+                Suggestion.was_taken == True
+            ).count()
+
+            skipped_count = session.query(Suggestion).filter(
+                Suggestion.ts >= start_dt,
+                Suggestion.ts <= end_dt,
+                Suggestion.was_taken == False
+            ).count()
+
+            # 3. Closed Trades stats
+            closed_trades = session.query(TradeTaken).filter(
+                TradeTaken.close_time >= start_dt,
+                TradeTaken.close_time <= end_dt
+            ).all()
+
+            trades_count = len(closed_trades)
+            win_count = sum(1 for t in closed_trades if t.pnl and t.pnl > 0)
+            loss_count = sum(1 for t in closed_trades if t.pnl and t.pnl < 0)
+            total_pnl = sum(t.pnl for t in closed_trades if t.pnl is not None)
+
+            # 4. Open Trades stats (current active risk)
+            active_trades = session.query(TradeTaken).filter(
+                TradeTaken.close_time == None
+            ).all()
+
+            # Win Rate
+            win_rate = (win_count / trades_count * 100.0) if trades_count > 0 else 0.0
+
+            # Suggestions Taken ratio
+            total_resolved_suggestions = taken_count + skipped_count
+            taken_ratio = (taken_count / total_resolved_suggestions * 100.0) if total_resolved_suggestions > 0 else 0.0
+
+            return {
+                "date": date_str,
+                "suggestions_count": suggestions_count,
+                "taken_count": taken_count,
+                "skipped_count": skipped_count,
+                "taken_ratio_pct": taken_ratio,
+                "trades_count": trades_count,
+                "win_count": win_count,
+                "loss_count": loss_count,
+                "win_rate_pct": win_rate,
+                "total_pnl": total_pnl,
+                "active_trades_count": len(active_trades)
+            }
+        except Exception as e:
+            logger.error(f"Error compiling summary metrics: {e}")
+            return {}
         finally:
             session.close()

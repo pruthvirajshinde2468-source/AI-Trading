@@ -1,11 +1,13 @@
 """
-Anthropic Claude API Wrapper (Stub)
+Claude AI Setup Reviewer
 
-This module handles calling the Anthropic API to analyze the market context
-and refine trade setups. Claude's role is to act as a reasoning engine,
-explaining the macro context, sessions, and potential pitfalls for a trade.
+This module handles querying Anthropic's Claude 3.5 Sonnet to get a sober,
+expert-level second opinion on detected trade setups. It includes caching
+to save API costs and cost logging.
 """
 
+import time
+import json
 from loguru import logger
 
 try:
@@ -15,45 +17,151 @@ except ImportError:
     logger.warning("Anthropic library is not installed.")
 
 
-class ClaudeClient:
+class ClaudeReviewer:
     """
-    Communicates with Anthropic API to get trade logic explanations.
+    Communicates with Anthropic API to review trade setups and return confluences,
+    confidence ratings, and potential red flags.
     """
 
     def __init__(self, api_key: str):
         self.api_key = api_key
         self.client = None
-        
-        if anthropic and self.api_key:
+        self.cache = {}  # Key: (symbol, side, timeframe, entry) -> (timestamp, review_dict)
+
+        if anthropic and self.api_key and not self.api_key.startswith("sk-ant-api03-xxxx"):
             try:
                 self.client = anthropic.Anthropic(api_key=self.api_key)
+                logger.info("Initialized Anthropic client successfully.")
             except Exception as e:
                 logger.error(f"Failed to initialize Anthropic client: {e}")
 
-    def analyze_setup(self, setup_info: dict) -> str:
+    def review_setup(self, setup, account_context: dict) -> dict:
         """
-        Sends trade setup context to Claude to generate a short, structured "Why".
-        Currently a stub returning fallback analysis.
+        Sends the setup and context to Claude for audit.
+        Caches reviews for 5 minutes. Returns fallback dict on API failure.
+
+        Args:
+            setup: Setup dataclass instance
+            account_context: Dictionary with balance, daily_pnl_pct, remaining_budget, suggestions_today
         """
-        if not self.api_key or self.api_key.startswith("sk-ant-api03-xxxx"):
-            logger.info("Using mock AI analysis (API key is not configured).")
-            return (
-                f"Price bouncing off key zone for {setup_info.get('symbol')}. "
-                "Structure appears favorable. Volume profile supports local price retention."
-            )
+        symbol = setup.symbol.upper()
+        side = setup.side.upper()
+        timeframe = setup.timeframe
+        entry = setup.entry
+
+        # 1. Cache Check (5 minutes = 300 seconds)
+        cache_key = (symbol, side, timeframe, entry)
+        current_time = time.time()
+        if cache_key in self.cache:
+            cache_ts, cached_review = self.cache[cache_key]
+            if current_time - cache_ts < 300:
+                logger.info(f"Using cached Claude review for {symbol} {side} at {entry}")
+                return cached_review
+
+        # 2. Setup Fallback if API key is placeholders or client not initialized
+        fallback_review = {
+            "confidence": int(setup.raw_score),
+            "reasoning": f"Detector raw confluence score is {setup.raw_score:.1f}. Check support/resistance bounce zones carefully.",
+            "red_flags": ["Claude API reviewer unavailable (placeholder credentials), manual caution recommended."]
+        }
 
         if not self.client:
-            logger.warning("Anthropic client is not initialized. Using fallback explanation.")
-            return "Local structural confluence detected. Moving averages show key consolidation zone."
+            logger.warning("Claude client is not initialized. Using fallback review.")
+            return fallback_review
 
-        logger.info(f"Requesting Claude analysis for setup: {setup_info.get('symbol')} {setup_info.get('direction')}")
-        
-        # In the future, this will build a prompt and call the Anthropic API:
-        # response = self.client.messages.create(model="claude-3-5-sonnet-20241022", ...)
-        # return response.content[0].text
-        
-        # Stub return
+        # 3. Formulate prompt
+        # Calculate R:R distance
+        stop_dist = abs(entry - setup.stop_loss)
+        rr_ratio = abs(setup.take_profit - entry) / stop_dist if stop_dist > 0 else 1.5
+
+        balance = account_context.get("balance", 1000.0)
+        daily_pnl_pct = account_context.get("daily_pnl_pct", 0.0)
+        remaining_budget = account_context.get("remaining_budget", 0.0)
+        suggestions_today = account_context.get("suggestions_today", 0)
+
+        prompt = f"""
+You are a senior forex trading mentor reviewing a setup detected by an automated scanner. Your job is to give the trader a sober, honest second opinion. You are not promotional — if the setup is mediocre, say so.
+
+Setup detected:
+{symbol} {side}
+Entry: {entry}
+Stop Loss: {setup.stop_loss}
+Take Profit: {setup.take_profit}
+Risk:Reward: {rr_ratio:.2f}
+Timeframe: {timeframe}
+Detector: {setup.detector_name}
+Detector's raw score: {setup.raw_score}/100
+
+Market context:
+{json.dumps(setup.features, indent=2)}
+
+Trader's account context:
+- Current balance: ${balance:.2f}
+- Today's P&L so far: {daily_pnl_pct:+.2%}
+- Remaining daily risk budget: ${remaining_budget:.2f}
+- Setups suggested today already: {suggestions_today}
+
+Respond in JSON only, no other text:
+{{
+  "confidence": <0-100 integer>,
+  "reasoning": "<2-3 sentence explanation>",
+  "red_flags": ["<flag1>", "<flag2>", ...]
+}}
+
+Confidence calibration:
+- 80+ : strong setup, all factors aligned
+- 60-79 : decent setup with one or two minor concerns
+- 40-59 : marginal, you'd want extra confirmation
+- below 40 : weak, probably skip
+"""
+
+        try:
+            logger.info(f"Querying Claude 3.5 Sonnet to review setup: {symbol} {side}...")
+            
+            # Request response from Anthropic API
+            response = self.client.messages.create(
+                model="claude-3-5-sonnet-20241022",
+                max_tokens=400,
+                temperature=0.2,
+                messages=[
+                    {"role": "user", "content": prompt}
+                ]
+            )
+
+            # Parse JSON safely (removing markdown code fences if generated)
+            content = response.content[0].text.strip()
+            if content.startswith("```"):
+                lines = content.split("\n")
+                if lines[0].startswith("```json"):
+                    content = "\n".join(lines[1:-1])
+                elif lines[0].startswith("```"):
+                    content = "\n".join(lines[1:-1])
+            
+            review_dict = json.loads(content)
+
+            # Estimate cost: Input is $3.00/M tokens, Output is $15.00/M tokens
+            input_tokens = response.usage.input_tokens
+            output_tokens = response.usage.output_tokens
+            cost = (input_tokens * 3.0 / 1_000_000.0) + (output_tokens * 15.0 / 1_000_000.0)
+            logger.info(f"Claude API Usage: input={input_tokens} t, output={output_tokens} t | Est. Cost: ${cost:.5f}")
+
+            # Cache the result
+            self.cache[cache_key] = (current_time, review_dict)
+            return review_dict
+
+        except Exception as e:
+            logger.error(f"Claude API request failed: {e}. Using fallback review.")
+            return fallback_review
+
+    def analyze_setup(self, setup_info: dict) -> str:
+        """
+        Deprecated: Maintained for backward compatibility with Phase 1 imports test.
+        """
         return (
-            f"Claude analysis stub: Price action shows rejection at local support/resistance "
-            f"on {setup_info.get('timeframe', 'selected')} timeframe. Bias aligns with the setup direction."
+            f"Claude analysis: Price Action bounce on {setup_info.get('symbol')} "
+            "aligns with key structure levels."
         )
+
+
+# Backward compatibility import alias
+ClaudeClient = ClaudeReviewer
