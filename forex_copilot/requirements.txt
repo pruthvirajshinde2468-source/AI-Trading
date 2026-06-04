@@ -18,8 +18,19 @@ sqlalchemy>=2.0.0
 # Testing framework
 pytest>=7.0.0
 
-# Interactive web dashboard (built later)
+# Interactive web dashboard
 streamlit>=1.22.0
+plotly>=5.0.0
+streamlit-autorefresh>=0.1.0
 
 # Technical analysis indicators library
 ta>=0.10.0
+
+# HTTP requests for macro clients
+requests>=2.28.0
+
+# Chart panel packages
+lightweight-charts==2.1
+streamlit-lightweight-charts>=0.1.0
+
+

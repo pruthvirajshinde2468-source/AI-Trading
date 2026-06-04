@@ -34,3 +34,13 @@ TELEGRAM_CHAT_ID = "987654321"       # Your personal Telegram user ID (or group 
 # the "Why" behind detected setups.
 # Get your API key from https://console.anthropic.com/
 ANTHROPIC_API_KEY = "sk-ant-api03-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+
+# =====================================================================
+# Macro Data Credentials
+# =====================================================================
+# FRED API (free, https://fred.stlouisfed.org/docs/api/api_key.html)
+FRED_API_KEY = "your_fred_api_key_here"
+
+# CFTC Socrata API (optional, for higher rate limits)
+CFTC_APP_TOKEN = ""
+

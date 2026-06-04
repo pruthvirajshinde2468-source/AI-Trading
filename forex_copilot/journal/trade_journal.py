@@ -12,7 +12,7 @@ Why SQLite:
 
 import os
 from datetime import datetime, date, time, timedelta
-from sqlalchemy import create_engine, Column, Integer, Float, String, DateTime, Boolean, ForeignKey, Date
+from sqlalchemy import create_engine, Column, Integer, Float, String, DateTime, Boolean, ForeignKey, Date, text
 from sqlalchemy.orm import declarative_base, sessionmaker
 from loguru import logger
 
@@ -41,6 +41,7 @@ class Suggestion(Base):
     was_taken = Column(Boolean, nullable=True, default=None)  # True = taken, False = skipped, None = suggested
     telegram_message_id = Column(Integer, nullable=True, index=True)
     skipped_reason = Column(String(200), nullable=True)
+    detector_name = Column(String(100), nullable=True)
 
 
 class TradeTaken(Base):
@@ -96,6 +97,16 @@ class DailySummary(Base):
     loss_count = Column(Integer, nullable=False, default=0)
 
 
+class EquitySnapshot(Base):
+    """ORM Model for periodic equity snapshots used to plot the equity curve."""
+    __tablename__ = 'equity_snapshots'
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    ts = Column(DateTime, default=datetime.utcnow, index=True)
+    equity = Column(Float, nullable=False)
+    balance = Column(Float, nullable=False)
+
+
 class TradeJournal:
     """
     Database interface managing connection pooling and ORM queries.
@@ -113,7 +124,23 @@ class TradeJournal:
         self.engine = create_engine(f"sqlite:///{self.db_path}", connect_args={"check_same_thread": False})
         Base.metadata.create_all(self.engine)
         self.Session = sessionmaker(bind=self.engine)
+        self._run_migrations()
         logger.info(f"Trade journal database initialized: {self.db_path}")
+
+    def _run_migrations(self):
+        """Adds any columns that don't exist in older database files."""
+        with self.engine.connect() as conn:
+            result = conn.execute(text("PRAGMA table_info(suggestions)"))
+            existing = {row[1] for row in result.fetchall()}
+            new_cols = {
+                "telegram_message_id": "INTEGER",
+                "skipped_reason": "TEXT",
+                "detector_name": "TEXT",
+            }
+            for col, col_type in new_cols.items():
+                if col not in existing:
+                    conn.execute(text(f"ALTER TABLE suggestions ADD COLUMN {col} {col_type}"))
+            conn.commit()
 
     # =====================================================================
     # Account State Helpers
@@ -191,7 +218,8 @@ class TradeJournal:
             entry = float(setup.entry if is_dataclass else setup['entry'])
             sl = float(setup.stop_loss if is_dataclass else setup['sl'])
             tp = float(setup.take_profit if is_dataclass else setup['tp'])
-            
+            detector_name = setup.detector_name if is_dataclass else setup.get('detector_name', None)
+
             # Determine confidence and reasoning (with AI review integration)
             raw_score = float(setup.raw_score if is_dataclass else setup.get('raw_score', setup.get('confidence', 50.0)))
             confidence = raw_score
@@ -216,7 +244,8 @@ class TradeJournal:
                 risk_amount=float(risk_usd),
                 confidence=confidence,
                 reasoning_text=reasoning_text,
-                telegram_message_id=telegram_message_id
+                telegram_message_id=telegram_message_id,
+                detector_name=detector_name,
             )
             session.add(suggestion)
             session.commit()
@@ -542,7 +571,7 @@ class TradeJournal:
         Queries database logs to return performance statistics for a specific date (defaults to today).
         """
         if query_date is None:
-            query_date = date.today()
+            query_date = datetime.utcnow().date()
 
         session = self.Session()
         try:
@@ -608,5 +637,236 @@ class TradeJournal:
         except Exception as e:
             logger.error(f"Error compiling summary metrics: {e}")
             return {}
+        finally:
+            session.close()
+
+    # =====================================================================
+    # Equity Snapshots
+    # =====================================================================
+
+    def add_equity_snapshot(self, equity: float, balance: float) -> None:
+        """Records a point-in-time equity reading for the equity curve chart."""
+        session = self.Session()
+        try:
+            session.add(EquitySnapshot(equity=float(equity), balance=float(balance)))
+            session.commit()
+        except Exception as e:
+            session.rollback()
+            logger.error(f"Failed to add equity snapshot: {e}")
+        finally:
+            session.close()
+
+    def get_equity_snapshots(self, since_dt: datetime) -> list:
+        """Returns equity snapshot dicts ordered by time since since_dt."""
+        session = self.Session()
+        try:
+            rows = session.query(EquitySnapshot).filter(
+                EquitySnapshot.ts >= since_dt
+            ).order_by(EquitySnapshot.ts).all()
+            return [{"ts": r.ts, "equity": r.equity, "balance": r.balance} for r in rows]
+        except Exception as e:
+            logger.error(f"Failed to get equity snapshots: {e}")
+            return []
+        finally:
+            session.close()
+
+    # =====================================================================
+    # Dashboard & Review Query Methods
+    # =====================================================================
+
+    def get_suggestions_for_period(self, start: datetime, end: datetime) -> list:
+        """Returns all suggestion dicts within [start, end]."""
+        session = self.Session()
+        try:
+            rows = session.query(Suggestion).filter(
+                Suggestion.ts >= start, Suggestion.ts <= end
+            ).order_by(Suggestion.ts.desc()).all()
+            return [
+                {
+                    "id": r.id, "ts": r.ts, "symbol": r.symbol, "side": r.side,
+                    "entry": r.entry, "sl": r.sl, "tp": r.tp,
+                    "lot_size": r.lot_size, "risk_amount": r.risk_amount,
+                    "confidence": r.confidence, "reasoning_text": r.reasoning_text,
+                    "was_taken": r.was_taken, "skipped_reason": r.skipped_reason,
+                    "detector_name": r.detector_name,
+                }
+                for r in rows
+            ]
+        except Exception as e:
+            logger.error(f"Failed to get suggestions for period: {e}")
+            return []
+        finally:
+            session.close()
+
+    def get_trades_for_period(self, start: datetime, end: datetime, include_open: bool = False) -> list:
+        """
+        Returns trades closed within [start, end], joined with their linked suggestion.
+        When include_open=True, also returns still-open trades whose open_time <= end.
+        """
+        session = self.Session()
+        try:
+            q = session.query(TradeTaken, Suggestion).outerjoin(
+                Suggestion, TradeTaken.suggestion_id == Suggestion.id
+            )
+            if include_open:
+                q = q.filter(
+                    TradeTaken.open_time <= end,
+                    (TradeTaken.close_time >= start) | (TradeTaken.close_time == None)
+                )
+            else:
+                q = q.filter(TradeTaken.close_time >= start, TradeTaken.close_time <= end)
+
+            result = []
+            for trade, sugg in q.order_by(TradeTaken.open_time.desc()).all():
+                r_multiple = None
+                if trade.pnl is not None and sugg and sugg.risk_amount and sugg.risk_amount > 0:
+                    r_multiple = round(trade.pnl / sugg.risk_amount, 2)
+                result.append({
+                    "id": trade.id, "ticket": trade.ticket,
+                    "suggestion_id": trade.suggestion_id,
+                    "symbol": trade.symbol, "side": trade.side,
+                    "entry": trade.entry, "sl": trade.sl, "tp": trade.tp,
+                    "lot_size": trade.lot_size,
+                    "open_time": trade.open_time, "close_time": trade.close_time,
+                    "close_price": trade.close_price, "pnl": trade.pnl,
+                    "close_reason": trade.close_reason, "notes": trade.notes,
+                    "r_multiple": r_multiple,
+                    "detector_name": sugg.detector_name if sugg else None,
+                    "confidence": sugg.confidence if sugg else None,
+                    "reasoning_text": sugg.reasoning_text if sugg else None,
+                    "suggested_entry": sugg.entry if sugg else None,
+                    "risk_amount": sugg.risk_amount if sugg else None,
+                })
+            return result
+        except Exception as e:
+            logger.error(f"Failed to get trades for period: {e}")
+            return []
+        finally:
+            session.close()
+
+    def get_alltime_stats(self) -> dict:
+        """Returns all-time performance statistics for the dashboard."""
+        session = self.Session()
+        try:
+            closed = session.query(TradeTaken).filter(TradeTaken.close_time != None).all()
+            total = len(closed)
+            wins = [t for t in closed if t.pnl and t.pnl > 0]
+            losses = [t for t in closed if t.pnl and t.pnl < 0]
+            total_pnl = sum(t.pnl for t in closed if t.pnl) if closed else 0.0
+            gross_profit = sum(t.pnl for t in wins)
+            gross_loss = abs(sum(t.pnl for t in losses))
+            profit_factor = gross_profit / gross_loss if gross_loss > 0 else 0.0
+
+            # Max drawdown from equity snapshots
+            snapshots = session.query(EquitySnapshot).order_by(EquitySnapshot.ts).all()
+            max_dd_pct = 0.0
+            if snapshots:
+                peak = snapshots[0].equity
+                for s in snapshots:
+                    if s.equity > peak:
+                        peak = s.equity
+                    if peak > 0:
+                        dd = (peak - s.equity) / peak
+                        if dd > max_dd_pct:
+                            max_dd_pct = dd
+
+            best = max(closed, key=lambda t: t.pnl or 0, default=None)
+            worst = min(closed, key=lambda t: t.pnl or 0, default=None)
+
+            current_eq_str = self.get_account_state("current_equity")
+            account_start = self.get_account_start_equity()
+            current_eq = float(current_eq_str) if current_eq_str else None
+            total_pnl_pct = 0.0
+            if current_eq and account_start and account_start > 0:
+                total_pnl_pct = (current_eq - account_start) / account_start * 100
+
+            return {
+                "total_trades": total,
+                "wins": len(wins),
+                "losses": len(losses),
+                "win_rate_pct": len(wins) / total * 100 if total > 0 else 0.0,
+                "total_pnl": total_pnl,
+                "total_pnl_pct": total_pnl_pct,
+                "profit_factor": profit_factor,
+                "max_drawdown_pct": max_dd_pct * 100,
+                "best_trade": {
+                    "symbol": best.symbol, "pnl": best.pnl,
+                    "open_time": best.open_time, "close_reason": best.close_reason
+                } if best else None,
+                "worst_trade": {
+                    "symbol": worst.symbol, "pnl": worst.pnl,
+                    "open_time": worst.open_time, "close_reason": worst.close_reason
+                } if worst else None,
+            }
+        except Exception as e:
+            logger.error(f"Failed to get all-time stats: {e}")
+            return {
+                "total_trades": 0, "wins": 0, "losses": 0, "win_rate_pct": 0.0,
+                "total_pnl": 0.0, "total_pnl_pct": 0.0, "profit_factor": 0.0,
+                "max_drawdown_pct": 0.0, "best_trade": None, "worst_trade": None,
+            }
+        finally:
+            session.close()
+
+    def get_pattern_lab_data(self, since_dt: datetime) -> dict:
+        """
+        Returns win-rate breakdowns by hour, pair, detector, and confidence bucket
+        for the Pattern Lab section, covering trades closed since since_dt.
+        """
+        session = self.Session()
+        try:
+            rows = session.query(TradeTaken, Suggestion).outerjoin(
+                Suggestion, TradeTaken.suggestion_id == Suggestion.id
+            ).filter(
+                TradeTaken.close_time >= since_dt,
+                TradeTaken.pnl != None
+            ).all()
+
+            if not rows:
+                return {"total_trades": 0, "by_hour": {}, "by_pair": {}, "by_detector": {}, "by_confidence": {}, "r_multiples_by_detector": {}}
+
+            by_hour: dict = {}
+            by_pair: dict = {}
+            by_detector: dict = {}
+            by_confidence: dict = {"40-59": {"wins": 0, "total": 0}, "60-79": {"wins": 0, "total": 0}, "80+": {"wins": 0, "total": 0}}
+            r_lists: dict = {}
+
+            for trade, sugg in rows:
+                is_win = trade.pnl > 0
+                h = trade.open_time.hour if trade.open_time else 0
+                sym = trade.symbol
+                det = (sugg.detector_name if sugg else None) or "unknown"
+
+                for bucket, d in [(h, by_hour), (sym, by_pair), (det, by_detector)]:
+                    if bucket not in d:
+                        d[bucket] = {"wins": 0, "total": 0, "pnl": 0.0}
+                    d[bucket]["total"] += 1
+                    d[bucket]["pnl"] = d[bucket].get("pnl", 0.0) + (trade.pnl or 0.0)
+                    if is_win:
+                        d[bucket]["wins"] += 1
+
+                if sugg and sugg.confidence is not None:
+                    conf = sugg.confidence
+                    bucket_key = "40-59" if conf < 60 else ("60-79" if conf < 80 else "80+")
+                    by_confidence[bucket_key]["total"] += 1
+                    if is_win:
+                        by_confidence[bucket_key]["wins"] += 1
+
+                if trade.pnl is not None and sugg and sugg.risk_amount and sugg.risk_amount > 0:
+                    r_lists.setdefault(det, []).append(trade.pnl / sugg.risk_amount)
+
+            r_avg = {k: round(sum(v) / len(v), 2) for k, v in r_lists.items() if v}
+
+            return {
+                "total_trades": len(rows),
+                "by_hour": by_hour,
+                "by_pair": by_pair,
+                "by_detector": by_detector,
+                "by_confidence": by_confidence,
+                "r_multiples_by_detector": r_avg,
+            }
+        except Exception as e:
+            logger.error(f"Failed to get pattern lab data: {e}")
+            return {"total_trades": 0}
         finally:
             session.close()

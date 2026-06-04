@@ -65,4 +65,17 @@ MAX_SUGGESTIONS_PER_DAY = 5
 
 # List of enabled trade setup detector modules.
 # We start with the classic support and resistance detector.
-ENABLED_DETECTORS = ["support_resistance"]
+ENABLED_DETECTORS = ["support_resistance", "trend_continuation"]
+NEWS_PAUSE_ENABLED = True
+
+# =====================================================================
+# Macro Context Layer
+# =====================================================================
+MACRO_ENABLED = True
+
+MACRO_CACHE_TTL_FRED = 21600       # 6 hours
+MACRO_CACHE_TTL_ECB = 21600        # 6 hours  
+MACRO_CACHE_TTL_COT = 86400        # 24 hours
+MACRO_CACHE_TTL_CALENDAR = 14400   # 4 hours
+MACRO_CACHE_TTL_GOLD = 3600        # 1 hour
+

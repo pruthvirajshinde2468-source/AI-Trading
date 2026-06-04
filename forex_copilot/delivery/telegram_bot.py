@@ -41,9 +41,10 @@ class TelegramNotifier:
     Also polls for user replies (taken / skipped) and slash commands (/summary, /review).
     """
 
-    def __init__(self, bot_token: str, chat_id: str):
+    def __init__(self, bot_token: str, chat_id: str, api_key: str = ""):
         self.bot_token = bot_token
         self.chat_id = chat_id
+        self.api_key = api_key or ""
         self.last_sent_time = 0.0  # Timestamp of the last sent message (Unix epoch)
         self.rate_limit_seconds = 3.0
         # Tracks the last processed update_id so we don't re-process old messages.
@@ -116,6 +117,8 @@ class TelegramNotifier:
         daily_pnl = setup_dict.get("daily_pnl", 0.0)
         daily_pnl_pct = setup_dict.get("daily_pnl_pct", 0.0)
         risk_budget_left = setup_dict.get("risk_budget_left", 0.0)
+        macro_summary = setup_dict.get("macro_summary")
+        next_event = setup_dict.get("next_event")
 
         # Decide precision based on symbol type (e.g. Gold is 2 decimals, standard pairs 4/5)
         decimals = 2 if ("XAU" in symbol or "JPY" in symbol) else 4
@@ -128,23 +131,34 @@ class TelegramNotifier:
 
         # Construct a beautiful visual message block
         # We use HTML tags supported by Telegram (<b>, <code>, <i>, <pre>)
-        card = (
-            f"🎯 <b>SETUP: {symbol} {direction}</b>\n"
-            f"───────────────────\n"
-            f"Entry: <code>{entry:.{decimals}f}</code>\n"
-            f"Stop Loss: <code>{sl:.{decimals}f}</code> (-{sl_pips:.0f} pips)\n"
-            f"Take Profit: <code>{tp:.{decimals}f}</code> (+{tp_pips:.0f} pips, R:R 1:{rr_ratio:.1f})\n\n"
-            f"Position Size: <b>{lot_size:.2f} lots</b>\n"
-            f"Risk: <b>${risk_amount:.2f}</b> ({risk_pct:.1f}% of balance)\n\n"
-            f"Detector Score: <b>{raw_score:.0f}/100</b>\n"
-            f"Claude Confidence: <b>{ai_confidence:.0f}/100</b>\n\n"
-            f"Why: <i>{reason}</i>\n\n"
-            f"Daily P&L: <b>${daily_pnl:+.2f} ({daily_pnl_pct:+.2f}%)</b> | Risk budget left: <b>${risk_budget_left:.2f}</b>\n\n"
-            f"⚠️ <i>This is a suggestion, not financial advice.</i>\n"
+        card_parts = [
+            f"🎯 <b>SETUP: {symbol} {direction}</b>",
+            f"───────────────────",
+            f"Entry: <code>{entry:.{decimals}f}</code>",
+            f"Stop Loss: <code>{sl:.{decimals}f}</code> (-{sl_pips:.0f} pips)",
+            f"Take Profit: <code>{tp:.{decimals}f}</code> (+{tp_pips:.0f} pips, R:R 1:{rr_ratio:.1f})\n",
+            f"Position Size: <b>{lot_size:.2f} lots</b>",
+            f"Risk: <b>${risk_amount:.2f}</b> ({risk_pct:.1f}% of balance)\n",
+            f"Detector Score: <b>{raw_score:.0f}/100</b>",
+            f"Claude Confidence: <b>{ai_confidence:.0f}/100</b>\n",
+            f"Why: <i>{reason}</i>\n"
+        ]
+
+        if macro_summary:
+            card_parts.append(f"🌐 Macro: {macro_summary}")
+        
+        card_parts.append(f"📅 Next: {next_event or 'No high-impact events in 24h'}\n")
+
+        card_parts.extend([
+            f"Daily P&L: <b>${daily_pnl:+.2f} ({daily_pnl_pct:+.2f}%)</b> | Risk budget left: <b>${risk_budget_left:.2f}</b>\n",
+            f"⚠️ <i>This is a suggestion, not financial advice.</i>",
             f"   <i>You decide whether to take the trade.</i>"
-        )
+        ])
+
+        card = "\n".join(card_parts)
 
         return self.send_message(card, level="SETUP")
+
 
     def _send_reply(self, reply_to_message_id: int, text: str):
         """
@@ -314,7 +328,12 @@ class TelegramNotifier:
                     continue
 
                 if text.startswith("/review"):
-                    self._handle_review_command(message["message_id"])
+                    self._handle_review_command(message["message_id"], journal)
+                    processed += 1
+                    continue
+
+                if text.startswith("/news"):
+                    self._handle_news_command(message["message_id"])
                     processed += 1
                     continue
 
@@ -412,19 +431,55 @@ class TelegramNotifier:
             logger.error(f"Error handling /summary command: {e}")
             self._send_reply(reply_to_msg_id, f"⚠️ Error generating summary: {e}")
 
-    def _handle_review_command(self, reply_to_msg_id: int):
+    def _handle_review_command(self, reply_to_msg_id: int, journal=None):
         """
-        Responds to /review with a stub confirmation.
-        A full weekly AI review can be wired in later.
+        Generates and sends the weekly AI review in response to /review.
+        Requires journal and a configured API key (stored on self.api_key).
         """
-        self._send_reply(
-            reply_to_msg_id,
-            "📝 <b>Weekly Review</b>\n\n"
-            "AI-powered weekly review is not yet implemented.\n"
-            "This will analyze your trading patterns, common mistakes, "
-            "and areas for improvement.\n\n"
-            "<i>Coming soon!</i>"
-        )
+        if not journal:
+            self._send_reply(reply_to_msg_id, "⚠️ Weekly review unavailable — journal not connected.")
+            return
+
+        self._send_reply(reply_to_msg_id, "⏳ Generating weekly review… this may take 15–30 seconds.")
+        try:
+            from forex_copilot.ai.weekly_review import generate_weekly_review
+            generate_weekly_review(journal, self.api_key, telegram=self)
+        except Exception as e:
+            logger.error(f"Weekly review generation failed: {e}")
+            self._send_reply(reply_to_msg_id, f"⚠️ Error generating review: {e}")
+
+    def _handle_news_command(self, reply_to_msg_id: int):
+        """
+        Responds to /news with today's/upcoming high-impact news events.
+        """
+        try:
+            from forex_copilot.detectors.news_aware import NewsAwarenessDetector
+            from forex_copilot.config import settings
+            
+            detector = NewsAwarenessDetector()
+            currencies = []
+            for pair in settings.ALLOWED_PAIRS:
+                currencies.extend(detector.get_currencies_for_symbol(pair))
+            currencies = list(set(currencies))
+            if not currencies:
+                currencies = ["USD", "EUR"]
+                
+            upcoming = detector.get_upcoming_events(currencies, max_hours=24)
+            
+            if not upcoming:
+                self._send_reply(reply_to_msg_id, "📅 <b>Economic News</b>\nNo upcoming high-impact events for your pairs in the next 24 hours.")
+                return
+                
+            lines = ["📅 <b>Upcoming High-Impact News (Next 24h)</b>", "───────────────────"]
+            for e in upcoming:
+                # Format time nicely, e.g. HH:MM UTC
+                time_str = e["date"].strftime("%H:%M UTC")
+                lines.append(f"• <b>{e['country']}</b>: {e['title']} at <code>{time_str}</code>")
+                
+            self._send_reply(reply_to_msg_id, "\n".join(lines))
+        except Exception as e:
+            logger.error(f"Error handling /news command: {e}")
+            self._send_reply(reply_to_msg_id, f"⚠️ Error fetching news calendar: {e}")
 
     # =====================================================================
     # Reply Parsing Helpers
